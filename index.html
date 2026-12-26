@@ -680,12 +680,24 @@ svg.leaflet-image-layer.leaflet-interactive path {
   #query { flex: 1; min-width: 0; padding: 0 14px; background: var(--field); }
   #query::placeholder { color: var(--dim); }
   #search button { padding: 0 16px; background: var(--field); }
-  #map { flex: 1; min-height: 0; background: #d5d8dc; }
-  #panel { padding: 12px 16px calc(12px + env(safe-area-inset-bottom)); }
+  #map { flex: 1 0 150px; background: #d5d8dc; }
+  #panel { overflow-y: auto; padding: 12px 16px calc(12px + env(safe-area-inset-bottom)); }
   #coords { font-size: 20px; font-weight: 600; font-variant-numeric: tabular-nums; }
-  #status { min-height: 2.7em; color: var(--dim); }
+  #status { min-height: 2.7em; margin-bottom: 8px; color: var(--dim); }
   #status.bad { color: #ff8a80; }
   #send { width: 100%; min-height: 54px; background: var(--red); color: #000; font-weight: 700; }
+  #setup { margin-top: 4px; }
+  #setup summary { display: flex; align-items: center; justify-content: center; min-height: 44px; color: var(--dim); cursor: pointer; list-style: none; }
+  #setup summary::-webkit-details-marker { display: none; }
+  #setup summary::after { content: '▴'; margin-left: 8px; }
+  #setup[open] summary::after { content: '▾'; }
+  #setup ol { margin: 0 0 12px; padding-left: 22px; color: var(--dim); font-size: 15px; }
+  #setup li + li { margin-top: 4px; }
+  #brightness-row { display: flex; align-items: center; gap: 12px; margin-bottom: 12px; }
+  #brightness { flex: 1; min-width: 0; accent-color: var(--red); }
+  #brightness-value { width: 3.2em; text-align: right; font-variant-numeric: tabular-nums; }
+  .pair { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .pair button { background: var(--field); font-weight: 600; }
   .pin { filter: drop-shadow(0 2px 3px rgb(0 0 0 / .5)); }
   .leaflet-bar button { display: block; width: 44px; height: 44px; min-height: 0; border-radius: 2px; background: #fff; }
   .leaflet-touch .leaflet-bar a { width: 44px; height: 44px; line-height: 44px; }
@@ -701,6 +713,22 @@ svg.leaflet-image-layer.leaflet-interactive path {
   <div id="coords">No place chosen</div>
   <div id="status" role="status">Tap the map to choose where the compass points.</div>
   <button id="send" disabled>Send to Sparrow</button>
+  <details id="setup">
+    <summary>Settings</summary>
+    <div id="brightness-row">
+      <label for="brightness">Brightness</label>
+      <input id="brightness" type="range" min="5" max="100" step="5" value="100">
+      <output id="brightness-value" for="brightness">100%</output>
+    </div>
+    <ol>
+      <li>Lay Sparrow flat, away from the phone and metal. Tap Calibrate, then turn it slowly clockwise for 2 full circles.</li>
+      <li>Point the top of its screen north and tap Set north.</li>
+    </ol>
+    <div class="pair">
+      <button id="cal">Calibrate</button>
+      <button id="north">Set north</button>
+    </div>
+  </details>
 </div>
 
 <script>/* @preserve
@@ -734,6 +762,7 @@ function say(text, bad = false) {
 const map = L.map('map').setView([0, 0], 2);
 L.tileLayer(TILES, {
   maxZoom: 19,
+  referrerPolicy: 'strict-origin-when-cross-origin', // OpenStreetMap refuses pages that don't say where they are
   attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
 }).addTo(map);
 
@@ -752,13 +781,22 @@ function choose(latlng) {
     pin.on('dragend', () => { choose(pin.getLatLng()); say('Ready to send.'); });
   }
   $('coords').textContent = asText(place);
-  $('send').disabled = sending;
+  updateButtons();
   try { localStorage.setItem('place', JSON.stringify([place.lat, place.lng])); } catch {}
 }
 
 const asText = p => `${p.lat.toFixed(6)}, ${p.lng.toFixed(6)}`;
 
 let sending = false;
+let calibrating = false; // the board is being turned, and will say when it has finished
+
+function updateButtons() {
+  $('send').disabled = sending || !pin;
+  $('brightness').disabled = sending;
+  $('cal').disabled = $('north').disabled = sending || calibrating;
+}
+
+$('setup').ontoggle = () => map.invalidateSize(); // the map changes height
 map.on('click', e => { choose(e.latlng); say('Ready to send.'); });
 
 let me = null;
@@ -790,7 +828,9 @@ map.addControl(new LocateButton());
 
 let saved = null;
 try { saved = JSON.parse(localStorage.getItem('place')); } catch {}
-if (saved) {
+if (!location.protocol.startsWith('http')) {
+  say('Open this page from its web address. The map may not load from a saved file.', true);
+} else if (saved) {
   choose(saved);
   map.setView(saved, 15);
   say('This is the last place you chose.');
@@ -843,7 +883,40 @@ $('search').onsubmit = async e => {
 
 let device = null; // the board, once picked
 let rx = null;     // set only while connected
-let onReply = null;
+let onReply = null; // set while waiting for the answer to something we sent
+let calibrationTimer;
+
+const CALIBRATION_WAIT_MS = 35000; // the board takes 30 s
+
+function setCalibrating(on) {
+  calibrating = on;
+  clearTimeout(calibrationTimer);
+  if (on) {
+    calibrationTimer = setTimeout(() => {
+      setCalibrating(false);
+      say('No result received. Check the screen on Sparrow.', true);
+    }, CALIBRATION_WAIT_MS);
+  }
+  updateButtons();
+}
+
+// The board words its messages for someone typing commands. Name the buttons instead.
+const forButtons = text => text
+  .replace(/send:? north/i, 'tap Set north')
+  .replace(/send:? cal\b/i, 'tap Calibrate')
+  .replace(/^tap/, 'Tap');
+
+function onBoardText(e) {
+  const text = new TextDecoder().decode(e.target.value).trim();
+  // A calibration result arrives by itself, maybe while we wait for something else.
+  // It never starts with OK, unlike the answers the board gives meanwhile.
+  if (onReply && !(calibrating && !text.startsWith('OK'))) {
+    onReply(text);
+  } else {
+    setCalibrating(false);
+    say(`Sparrow says: ${forButtons(text)}`);
+  }
+}
 
 const within = (promise, ms) => Promise.race([
   promise, new Promise((_, reject) => setTimeout(() => reject(new Error('timed out')), ms)),
@@ -854,7 +927,8 @@ async function connect() {
     device = await navigator.bluetooth.requestDevice({ filters: [{ services: [SERVICE] }] });
     device.addEventListener('gattserverdisconnected', () => {
       rx = null;
-      if (!sending) say('Sparrow disconnected. Send again to reconnect.');
+      setCalibrating(false);
+      if (!sending) say('Sparrow disconnected. It reconnects when you tap a button.');
     });
   }
   say('Connecting…');
@@ -866,9 +940,7 @@ async function connect() {
   say('Connected. If asked, type the PIN shown on Sparrow.');
   try {
     const tx = await service.getCharacteristic(TX);
-    tx.addEventListener('characteristicvaluechanged', e => {
-      if (onReply) onReply(new TextDecoder().decode(e.target.value).trim());
-    });
+    tx.addEventListener('characteristicvaluechanged', onBoardText);
     await within(tx.startNotifications(), PIN_WAIT_MS);
   } catch (err) {
     console.warn('no replies from the board:', err); // sending can still work
@@ -876,21 +948,22 @@ async function connect() {
   rx = writeTo;
 }
 
-$('send').onclick = async () => {
+/** Sends a command and shows the answer. Returns the answer, '' if none came, or null if not sent. */
+async function send(text) {
   if (!navigator.bluetooth) {
     say('This browser has no Bluetooth. On an iPhone, open this page in the Bluefy app.', true);
-    return;
+    return null;
   }
-  const text = asText(pin.getLatLng());
   sending = true;
-  $('send').disabled = true;
+  updateButtons();
   try {
     if (!rx || !device.gatt.connected) await connect();
     say('Sending…');
-    const reply = new Promise(resolve => { onReply = resolve; setTimeout(resolve, REPLY_WAIT_MS); });
+    const reply = new Promise(resolve => { onReply = resolve; setTimeout(resolve, REPLY_WAIT_MS, ''); });
     await within(rx.writeValueWithResponse(new TextEncoder().encode(text)), PIN_WAIT_MS);
     const answer = await reply;
-    say(answer ? `Sparrow says: ${answer}` : 'Sent.');
+    say(answer ? `Sparrow says: ${forButtons(answer)}` : 'Sent.');
+    return answer;
   } catch (err) {
     console.error(err);
     if (err.name === 'NotFoundError' && !device) {
@@ -901,11 +974,49 @@ $('send').onclick = async () => {
       rx = null;
       say(`Not sent (${err.message || err}). Check Sparrow is on and nearby, then try again.`, true);
     }
+    return null;
   } finally {
     onReply = null;
     sending = false;
-    $('send').disabled = false;
+    updateButtons();
   }
+}
+
+// Board code from before these commands were added takes them for bad coordinates.
+async function sendSetup(command) {
+  const answer = await send(command);
+  if (answer && answer.startsWith('Send: lat')) {
+    say('The code on Sparrow is too old for this. Flash the newest code first.', true);
+  }
+  return answer;
+}
+
+// The board remembers its brightness. This only remembers where to draw the slider.
+let brightness = 100;
+try { brightness = Number(localStorage.getItem('brightness')) || 100; } catch {}
+
+function drawBrightness(percent) {
+  $('brightness').value = percent;
+  $('brightness-value').value = `${percent}%`;
+}
+drawBrightness(brightness);
+
+$('brightness').oninput = () => drawBrightness($('brightness').value);
+$('brightness').onchange = async () => { // sent once, on letting go
+  const wanted = Number($('brightness').value);
+  const answer = await sendSetup(`bright ${wanted}`);
+  if (answer === '' || (answer && answer.startsWith('OK'))) {
+    brightness = wanted;
+    try { localStorage.setItem('brightness', brightness); } catch {}
+  }
+  drawBrightness(brightness);
+};
+
+$('send').onclick = () => send(asText(pin.getLatLng()));
+$('north').onclick = () => sendSetup('north');
+$('cal').onclick = async () => {
+  const answer = await sendSetup('cal');
+  if (answer && answer.startsWith('OK')) setCalibrating(true);
 };
 </script>
 </body>
